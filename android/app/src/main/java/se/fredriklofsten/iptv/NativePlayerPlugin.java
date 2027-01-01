@@ -47,6 +47,15 @@ public class NativePlayerPlugin extends Plugin {
         startActivityForResult(call, intent, "onPlayerClosed");
     }
 
+    // Lämnar (och tömmer) spelarens händelselogg om något krånglat
+    @PluginMethod
+    public void takeLog(PluginCall call) {
+        android.content.SharedPreferences sp = getContext().getSharedPreferences("spelare", android.content.Context.MODE_PRIVATE);
+        String l = sp.getString("logg", null);
+        if (l != null) sp.edit().remove("logg").apply();
+        JSObject out = new JSObject(); out.put("log", l == null ? "" : l); call.resolve(out);
+    }
+
     @ActivityCallback
     private void onPlayerClosed(PluginCall call, ActivityResult result) {
         if (call == null) return;

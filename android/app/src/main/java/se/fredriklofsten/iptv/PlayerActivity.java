@@ -6,6 +6,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -14,7 +15,9 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.Locale;
 import android.view.WindowManager;
 import android.widget.Toast;
@@ -37,10 +40,12 @@ import androidx.media3.common.Tracks;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.HttpDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
 import androidx.media3.ui.PlayerView;
 import androidx.media3.cast.CastPlayer;
 import androidx.media3.cast.SessionAvailabilityListener;
@@ -191,6 +196,10 @@ public class PlayerActivity extends AppCompatActivity {
         player = new ExoPlayer.Builder(this, renderers)
             .setMediaSourceFactory(sources)
             .setTrackSelector(tracks)
+            .setLoadControl(new DefaultLoadControl.Builder()
+                .setBufferDurationsMs(90000, 90000, 2500, 5000) // större marginal mot korta avbrott
+                .setTargetBufferBytes(64 * 1024 * 1024)          // men skonsamt mot TV:ns minne
+                .build())
             .build();
         view.setPlayer(player);
         active = player;
@@ -202,10 +211,11 @@ public class PlayerActivity extends AppCompatActivity {
         player.addListener(new Player.Listener() {
             @Override public void onPlaybackStateChanged(int state) {
                 if (active != player) return;
+                note(state == Player.STATE_READY ? "spelar" : state == Player.STATE_BUFFERING ? "buffrar" : state == Player.STATE_ENDED ? "slut" : "stoppad");
                 ui.removeCallbacks(stallWatch); ui.removeCallbacks(stableReset);
                 if (state == Player.STATE_READY) { hasPlayed = true; ui.postDelayed(stableReset, 30000); }
-                // Live: står bilden still länge utan fel är anslutningen död
-                if (state == Player.STATE_BUFFERING && isLive && hasPlayed) ui.postDelayed(stallWatch, STALL_MS);
+                // Buffrar det länge utan fel är anslutningen död (gäller även film och serier)
+                if (state == Player.STATE_BUFFERING) ui.postDelayed(stallWatch, hasPlayed ? STALL_MS : START_MS);
                 if (state == Player.STATE_ENDED) {
                     // En livekanal tar aldrig slut: servern stängde anslutningen, så anslut igen
                     if (isLive) { if (!scheduleRetry()) giveUpLive("STREAM_ENDED", null); }
@@ -217,6 +227,8 @@ public class PlayerActivity extends AppCompatActivity {
                 ui.removeCallbacks(stallWatch); ui.removeCallbacks(stableReset);
                 if (e.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && scheduleRetry()) return;
                 int http = httpCode(e);
+                trouble = true;
+                note("fel " + e.getErrorCodeName() + (http > 0 ? " http=" + http : "") + (e.getCause() != null ? " " + e.getCause().getClass().getSimpleName() : ""));
                 // 458 = för många samtidiga strömmar. Händer ofta när vår egen gamla anslutning inte hunnit
                 // släppas: vänta och försök igen i stället för att genast öppna fler.
                 if (http == 458 && scheduleRetry()) return;
@@ -234,6 +246,7 @@ public class PlayerActivity extends AppCompatActivity {
             }
         });
 
+        ui.postDelayed(frozenCheck, 3000);
         setupCast(root, in.getBooleanExtra("castOnStart", false));
         if (urls != null && urls.size() > 1) showLabel(title);
         else if (title != null && !title.isEmpty()) Toast.makeText(this, title, Toast.LENGTH_SHORT).show();
@@ -249,10 +262,14 @@ public class PlayerActivity extends AppCompatActivity {
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             .setUserAgent(userAgent)
-            .setConnectTimeoutMs(30000)
-            .setReadTimeoutMs(45000)
+            .setConnectTimeoutMs(15000)
+            .setReadTimeoutMs(15000)
             .setKeepPostFor302Redirects(true);
-        return new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, http));
+        return new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, http))
+            .setLoadErrorHandlingPolicy(new DefaultLoadErrorHandlingPolicy() {
+                // 458 (för många strömmar): inga snabba omförsök i bakgrunden, scheduleRetry väntar i stället
+                @Override public long getRetryDelayMsFor(LoadErrorInfo info) { return httpCode(info.exception) == 458 ? C.TIME_UNSET : super.getRetryDelayMsFor(info); }
+            });
     }
 
     private boolean isNetworkError(PlaybackException e) {
@@ -264,15 +281,38 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     // ===== Återanslutning =====
-    private static final long STALL_MS = 20000;
+    private static final long STALL_MS = 20000, START_MS = 40000, FROZEN_MS = 15000;
     private static final long[] RETRY_MS = { 2000, 5000, 10000, 15000, 20000 };
     private int retryCount = 0;
     private boolean hasPlayed = false, resumeOnStart = false;
     private String liveError = null;
     private final Runnable stableReset = () -> retryCount = 0; // stabil bild i 30 s: börja om räkningen
     private final Runnable stallWatch = () -> {
-        if (player != null && active == player && player.getPlayWhenReady() && !scheduleRetry()) giveUpLive("STALLED", null);
+        if (player != null && active == player && player.getPlayWhenReady()) stalled("hängde i buffring");
     };
+    private void stalled(String why) {
+        trouble = true; note(why);
+        if (scheduleRetry()) return;
+        if (isLive) { giveUpLive("STALLED", why); return; }
+        error = "STALLED"; errorDetail = why + " efter " + retryCount + " försök"; done();
+    }
+    // Spelaren säger att den spelar men bilden står still: starta om strömmen
+    private long lastPos = -1, lastMove = 0;
+    private final Runnable frozenCheck = new Runnable() { @Override public void run() {
+        if (player == null || finished) return;
+        long now = SystemClock.elapsedRealtime(), p = player.getCurrentPosition();
+        if (active != player || !player.isPlaying() || p != lastPos) { lastPos = p; lastMove = now; }
+        else if (now - lastMove > FROZEN_MS) { lastMove = now; stalled("bilden stod still"); }
+        ui.postDelayed(this, 3000);
+    } };
+    // Händelselogg: sparas direkt, så att den finns kvar även om appen stängs. Skickas bara om något krånglat.
+    private boolean trouble = false;
+    private final StringBuilder log = new StringBuilder();
+    private void note(String t) {
+        if (log.length() > 1500) log.delete(0, log.length() - 1500);
+        log.append(new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date())).append(" @").append(player != null ? player.getCurrentPosition() / 1000 : 0).append("s ").append(t).append(" | ");
+        if (trouble) getSharedPreferences("spelare", MODE_PRIVATE).edit().putString("logg", curTitle + ": " + log).apply();
+    }
     private final Runnable retryNow = () -> {
         // Har användaren redan tryckt play eller bytt kanal är spelaren inte längre stoppad
         if (player == null || finished || active != player || player.getPlaybackState() != Player.STATE_IDLE) return;
@@ -287,6 +327,7 @@ public class PlayerActivity extends AppCompatActivity {
     private boolean scheduleRetry() {
         if (retryCount >= RETRY_MS.length) return false;
         long wait = RETRY_MS[retryCount++];
+        note("försök " + retryCount + " om " + wait / 1000 + " s");
         player.stop();
         ui.removeCallbacks(retryNow); ui.postDelayed(retryNow, wait);
         showLabel("Återansluter… (" + retryCount + "/" + RETRY_MS.length + ")");
@@ -537,6 +578,9 @@ public class PlayerActivity extends AppCompatActivity {
 
     private void done() {
         if (finished) return;
+        // Användaren backade ut medan det stod och laddade: det räknas också som ett stopp
+        if (player != null && active == player && !ended && error == null && player.getPlaybackState() != Player.STATE_READY) trouble = true;
+        note("stängd");
         finished = true;
         Intent result = new Intent();
         Player p = active != null ? active : player;
