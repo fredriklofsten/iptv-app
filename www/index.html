@@ -2481,24 +2481,28 @@ function updateFavBtns(){
 // ====== UPPSPELNING ======
 function status(t, err){ msg($('status'), $('player').classList.contains('hidden') ? t : '', err); msg($('pstatus'), $('player').classList.contains('hidden') ? '' : t, err); }
 // Återanslutning för livekanaler: nytt försök när strömmen bryts eller fastnar, innan felet visas
-const RETRY_MAX = 4, STALL_MS = 12000, START_MS = 25000;
+const RETRY_MAX = 5, STALL_MS = 12000, START_MS = 25000;
+let played = false; // har strömmen visat bild? Då är ett avbrott tillfälligt och värt att försöka igen
 let retryN = 0, retryTimer = null, stallTimer = null, okTimer = null;
 function clearRetryTimers(){ clearTimeout(retryTimer); clearTimeout(stallTimer); clearTimeout(okTimer); retryTimer = stallTimer = okTimer = null; }
 const playerOpen = () => !$('player').classList.contains('hidden');
 function watchStall(c, ms){
   clearTimeout(stallTimer);
-  if (!c || TYPE(c) !== 'live') return;
+  if (!c || (TYPE(c) !== 'live' && !played)) return;
+  if (TYPE(c) !== 'live') ms = 45000; // film: hoppning i stora filer kan ta tid
   stallTimer = setTimeout(() => { stallTimer = null; if (nowItem === c && playerOpen() && !video.paused) streamFailed('Strömmen stannade. Kanalen kan vara offline.'); }, ms);
 }
 function streamFailed(msg){
   const c = nowItem;
-  // Android har en inbyggd spelare som tar över (liveFailed byter dit). Film och serier försöker inte om.
-  if (!c || TYPE(c) !== 'live' || !playerOpen() || (NativePlayer && !c._native) || retryN >= RETRY_MAX) { clearRetryTimers(); retryN = 0; liveFailed(msg); return; }
+  // Android har en inbyggd spelare som tar över (liveFailed byter dit). Film och serier försöker om när de redan spelat.
+  if (!c || (TYPE(c) !== 'live' && !played) || !playerOpen() || (NativePlayer && !c._native) || retryN >= RETRY_MAX) { clearRetryTimers(); retryN = 0; liveFailed(msg); return; }
   if (retryTimer) return;
+  savePos(c); // film: fortsätt på samma ställe
   retryN++;
   clearTimeout(stallTimer); clearTimeout(okTimer);
+  stop(); // släpp anslutningen direkt så att leverantören hinner frigöra platsen
   status('Återansluter… (' + retryN + '/' + RETRY_MAX + ')');
-  retryTimer = setTimeout(() => { retryTimer = null; if (nowItem === c && playerOpen()) startStream(c, true); }, Math.min(8000, 1000 * Math.pow(2, retryN - 1)));
+  retryTimer = setTimeout(() => { retryTimer = null; if (nowItem === c && playerOpen()) startStream(c, true); }, Math.min(15000, 2000 * Math.pow(2, retryN - 1)));
 }
 function stop(){
   clearRetryTimers();
@@ -2520,7 +2524,7 @@ function play(i){
 }
 function startStream(c, isRetry){
   stop();
-  if (!isRetry) retryN = 0;
+  if (!isRetry) { retryN = 0; played = false; }
   $('now').textContent = c.name;
   status(isRetry ? 'Återansluter… (' + retryN + '/' + RETRY_MAX + ')' : 'Ansluter…');
   watchStall(c, START_MS);
@@ -2542,13 +2546,14 @@ function startStream(c, isRetry){
     ts.on(mpegts.Events.ERROR, () => streamFailed('Kunde inte spela strömmen. Den kan vara offline eller blockera webbläsare.'));
     video.play().catch(() => {});
   } else if (!nativeHls && window.Hls && Hls.isSupported() && !/\.(mp4|webm|mp3|aac|mkv|avi|mov|m4v)$/.test(lower)){
-    hls = new Hls({ enableWorker: true, lowLatencyMode: true });
+    hls = new Hls({ enableWorker: true, lowLatencyMode: !IS_TV, backBufferLength: 30 }); // spara inte hela sändningen i TV:ns minne
+    let mediaErr = 0;
     hls.loadSource(url); hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, () => { video.play().catch(() => {}); updateTrackBtn(); });
     hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, updateTrackBtn); hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, updateTrackBtn);
     hls.on(Hls.Events.ERROR, (_, d) => {
       if (!d.fatal) return;
-      if (d.type === Hls.ErrorTypes.MEDIA_ERROR) { hls.recoverMediaError(); return; }
+      if (d.type === Hls.ErrorTypes.MEDIA_ERROR) { if (++mediaErr <= 3) { hls.recoverMediaError(); return; } }
       streamFailed('Kunde inte spela strömmen. Den kan vara offline eller blockera webbläsare.');
     });
   } else {
@@ -2556,6 +2561,7 @@ function startStream(c, isRetry){
   }
 }
 video.addEventListener('playing', () => {
+  played = true;
   status(''); clearTimeout(stallTimer); stallTimer = null;
   clearTimeout(okTimer); okTimer = setTimeout(() => { retryN = 0; }, 30000); // stabil bild i 30 s: börja om räkningen
 });
@@ -2582,7 +2588,7 @@ video.addEventListener('loadedmetadata', () => {
 video.addEventListener('waiting', () => { if (!retryTimer) status('Buffrar…'); clearTimeout(okTimer); watchStall(nowItem, STALL_MS); });
 video.addEventListener('error', () => {
   const c = nowItem;
-  if (!NATIVE && c && TYPE(c) !== 'live' && !c._m3u8 && !hls && /\.(mkv|avi|mov|ts|m4v)(\?|$)/i.test(c.url)) { c._m3u8 = true; status('Provar annat format…'); startStream(c, true); return; }
+  if (!NATIVE && c && TYPE(c) !== 'live' && !played && !c._m3u8 && !hls && /\.(mkv|avi|mov|ts|m4v)(\?|$)/i.test(c.url)) { c._m3u8 = true; status('Provar annat format…'); startStream(c, true); return; }
   if (!hls && !ts && video.getAttribute('src') && !(NATIVE && nowItem && !nowItem._fallback)) streamFailed(ExternalPlayer ? 'Kunde inte spela här. Tryck på ↗ Annan spelare för att öppna i t.ex. VLC.' : 'Kunde inte spela den här strömmen.', true);
 });
 
@@ -2754,6 +2760,7 @@ async function runNative(c, opts = {}){
   try { r = await NativePlayer.play(args); }
   catch (e) { r = { error: e?.message || 'okänt fel' }; }
   nativeBusy = false; r = r || {};
+  if (r.liveError) reportError('live', r.liveError, { url: c.url, native: true });
   if (r.castError) reportError('cast', r.castError, { type: TYPE(c), url: c.url, name: c.name });
   if (r.error) {
     reportError('player', r.error, { type: TYPE(c), url: c.url, name: c.name, detail: r.errorDetail || '' });

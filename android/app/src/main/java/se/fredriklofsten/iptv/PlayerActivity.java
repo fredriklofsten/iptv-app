@@ -36,6 +36,7 @@ import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
@@ -200,16 +201,35 @@ public class PlayerActivity extends AppCompatActivity {
 
         player.addListener(new Player.Listener() {
             @Override public void onPlaybackStateChanged(int state) {
-                if (state == Player.STATE_ENDED && active == player) { ended = true; done(); }
+                if (active != player) return;
+                ui.removeCallbacks(stallWatch); ui.removeCallbacks(stableReset);
+                if (state == Player.STATE_READY) { hasPlayed = true; ui.postDelayed(stableReset, 30000); }
+                // Live: står bilden still länge utan fel är anslutningen död
+                if (state == Player.STATE_BUFFERING && isLive && hasPlayed) ui.postDelayed(stallWatch, STALL_MS);
+                if (state == Player.STATE_ENDED) {
+                    // En livekanal tar aldrig slut: servern stängde anslutningen, så anslut igen
+                    if (isLive) { if (!scheduleRetry()) giveUpLive("STREAM_ENDED", null); }
+                    else { ended = true; done(); }
+                }
             }
             @Override public void onPlayerError(PlaybackException e) {
-                // Nätverksfel: prova nästa spelaridentitet innan vi ger upp
-                if (isNetworkError(e) && uaIndex < USER_AGENTS.length - 1) { retryWithNextAgent(); return; }
-                // Live: en kanal som inte fungerar ska inte stänga spelaren – visa felet och låt användaren byta
-                if (urls != null && urls.size() > 1) { showLabel("Kanalen fungerar inte just nu – byt med ▲▼"); uaIndex = 0; return; }
-                error = e.getErrorCodeName();
+                if (active != player) return;
+                ui.removeCallbacks(stallWatch); ui.removeCallbacks(stableReset);
+                if (e.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && scheduleRetry()) return;
+                int http = httpCode(e);
+                // 458 = för många samtidiga strömmar. Händer ofta när vår egen gamla anslutning inte hunnit
+                // släppas: vänta och försök igen i stället för att genast öppna fler.
+                if (http == 458 && scheduleRetry()) return;
+                // Har det redan spelat är identiteten godkänd: vänta lite och fortsätt där vi var
+                if (hasPlayed && (isNetworkError(e) || isLive) && scheduleRetry()) return;
+                // Aldrig kommit igång: prova nästa spelaridentitet innan vi ger upp
+                if (!hasPlayed && http != 458 && isNetworkError(e) && uaIndex < USER_AGENTS.length - 1) { retryWithNextAgent(); return; }
                 Throwable c = e.getCause();
-                errorDetail = "försök=" + (uaIndex + 1) + " ua=" + USER_AGENTS[uaIndex] + (c != null ? " orsak=" + c.getClass().getSimpleName() + ": " + c.getMessage() : "");
+                String det = "försök=" + (retryCount + uaIndex + 1) + " spelat=" + hasPlayed + " ua=" + USER_AGENTS[uaIndex] + (c != null ? " orsak=" + c.getClass().getSimpleName() + ": " + c.getMessage() : "");
+                // Live: en kanal som inte fungerar ska inte stänga spelaren – visa felet och låt användaren byta
+                if (urls != null && urls.size() > 1) { giveUpLive(e.getErrorCodeName(), det); return; }
+                error = e.getErrorCodeName();
+                errorDetail = det;
                 done();
             }
         });
@@ -241,6 +261,51 @@ public class PlayerActivity extends AppCompatActivity {
             || c == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
             || c == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
             || c == PlaybackException.ERROR_CODE_IO_UNSPECIFIED;
+    }
+
+    // ===== Återanslutning =====
+    private static final long STALL_MS = 20000;
+    private static final long[] RETRY_MS = { 2000, 5000, 10000, 15000, 20000 };
+    private int retryCount = 0;
+    private boolean hasPlayed = false, resumeOnStart = false;
+    private String liveError = null;
+    private final Runnable stableReset = () -> retryCount = 0; // stabil bild i 30 s: börja om räkningen
+    private final Runnable stallWatch = () -> {
+        if (player != null && active == player && player.getPlayWhenReady() && !scheduleRetry()) giveUpLive("STALLED", null);
+    };
+    private final Runnable retryNow = () -> {
+        // Har användaren redan tryckt play eller bytt kanal är spelaren inte längre stoppad
+        if (player == null || finished || active != player || player.getPlaybackState() != Player.STATE_IDLE) return;
+        reload();
+    };
+    private int httpCode(Throwable e) {
+        for (Throwable c = e; c != null; c = c.getCause())
+            if (c instanceof HttpDataSource.InvalidResponseCodeException) return ((HttpDataSource.InvalidResponseCodeException) c).responseCode;
+        return 0;
+    }
+    // Släpp anslutningen, vänta och anslut igen. Falskt när försöken är slut.
+    private boolean scheduleRetry() {
+        if (retryCount >= RETRY_MS.length) return false;
+        long wait = RETRY_MS[retryCount++];
+        player.stop();
+        ui.removeCallbacks(retryNow); ui.postDelayed(retryNow, wait);
+        showLabel("Återansluter… (" + retryCount + "/" + RETRY_MS.length + ")");
+        return true;
+    }
+    private void reload() {
+        long pos = isLive ? 0 : Math.max(0, player.getCurrentPosition());
+        player.setMediaSource(sources.createMediaSource(itemFor(curUrl, curTitle)), pos);
+        player.prepare();
+    }
+    private void giveUpLive(String code, String detail) {
+        liveError = code + " " + curTitle + (detail != null ? " " + detail : "");
+        player.stop();
+        retryCount = 0; uaIndex = 0;
+        showLabel(urls != null && urls.size() > 1 ? "Kanalen fungerar inte just nu – byt med ▲▼ eller tryck play" : "Kanalen fungerar inte just nu – tryck play för nytt försök");
+    }
+    private void resetRetry() {
+        ui.removeCallbacks(retryNow); ui.removeCallbacks(stallWatch); ui.removeCallbacks(stableReset);
+        retryCount = 0; hasPlayed = false;
     }
 
     // Starta om samma video med nästa spelaridentitet och fortsätt där vi var
@@ -332,6 +397,7 @@ public class PlayerActivity extends AppCompatActivity {
     private void switchTo(Player target) {
         if (target == null || target == active) return;
         Player prev = active;
+        resetRetry();
         if (target == castPlayer) { castViaProxy = false; mediaFormat = describeFormats(); }
         long pos = isLive ? C.TIME_UNSET : prev.getCurrentPosition();
         active = target;
@@ -421,6 +487,7 @@ public class PlayerActivity extends AppCompatActivity {
         index = (index + d + urls.size()) % urls.size();
         curUrl = urls.get(index); curTitle = titles.get(index);
         uaIndex = 0;
+        resetRetry();
         if (active == player) { sources = sourcesFor(USER_AGENTS[0]); player.setMediaSource(sources.createMediaSource(itemFor(curUrl, curTitle))); }
         else active.setMediaItem(itemFor(curUrl, curTitle));
         active.prepare();
@@ -482,6 +549,7 @@ public class PlayerActivity extends AppCompatActivity {
         result.putExtra("index", index);
         if (error != null) result.putExtra("error", error);
         if (errorDetail != null) result.putExtra("errorDetail", errorDetail);
+        if (liveError != null) result.putExtra("liveError", liveError);
         if (castError != null) result.putExtra("castError", castError);
         setResult(RESULT_OK, result);
         finish();
@@ -490,7 +558,30 @@ public class PlayerActivity extends AppCompatActivity {
     @Override
     protected void onPause() {
         super.onPause();
-        if (player != null && !isFinishing() && active == player) player.pause(); // castning fortsätter i bakgrunden
+        if (player != null && !isFinishing() && active == player) {
+            resumeOnStart = player.getPlayWhenReady();
+            player.pause(); // castning fortsätter i bakgrunden
+        }
+    }
+
+    // I bakgrunden: släpp anslutningen, annars tar appen upp en av leverantörens platser
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (player != null && !isFinishing() && active == player) {
+            ui.removeCallbacks(retryNow); ui.removeCallbacks(stallWatch); ui.removeCallbacks(stableReset);
+            player.stop();
+        }
+    }
+
+    // Tillbaka igen: fortsätt spela (förut blev bilden stående på paus)
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (player == null || finished || active != player || !resumeOnStart) return;
+        resumeOnStart = false;
+        if (player.getPlaybackState() == Player.STATE_IDLE) reload();
+        player.setPlayWhenReady(true);
     }
 
     @Override

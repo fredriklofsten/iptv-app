@@ -61,6 +61,8 @@ public class NativePlayerPlugin extends Plugin {
             if (err != null) out.put("error", err);
             String det = data.getStringExtra("errorDetail");
             if (det != null) out.put("errorDetail", det);
+            String le = data.getStringExtra("liveError");
+            if (le != null) out.put("liveError", le);
             String ce = data.getStringExtra("castError");
             if (ce != null) out.put("castError", ce);
         }
