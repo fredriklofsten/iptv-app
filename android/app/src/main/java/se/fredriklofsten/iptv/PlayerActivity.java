@@ -43,6 +43,9 @@ import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.analytics.AnalyticsListener;
+import androidx.media3.exoplayer.source.LoadEventInfo;
+import androidx.media3.exoplayer.source.MediaLoadData;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
@@ -204,10 +207,6 @@ public class PlayerActivity extends AppCompatActivity {
         view.setPlayer(player);
         active = player;
 
-        player.setMediaSource(sources.createMediaSource(itemFor(url, title)), Math.max(0, startMs));
-        player.setPlayWhenReady(true);
-        player.prepare();
-
         player.addListener(new Player.Listener() {
             @Override public void onPlaybackStateChanged(int state) {
                 if (active != player) return;
@@ -246,6 +245,23 @@ public class PlayerActivity extends AppCompatActivity {
             }
         });
 
+        // Varje anslutning loggas: med 1 tillåten ström är det antalet och ordningen som avgör
+        player.addAnalyticsListener(new AnalyticsListener() {
+            @Override public void onLoadStarted(EventTime t, LoadEventInfo l, MediaLoadData m) { if (!isLive) note("ansluter byte " + l.dataSpec.position); }
+            @Override public void onLoadError(EventTime t, LoadEventInfo l, MediaLoadData m, java.io.IOException e, boolean canceled) {
+                int http = httpCode(e);
+                trouble = true;
+                note("anslutning nekad/bruten " + (http > 0 ? "http=" + http : e.getClass().getSimpleName()));
+                if (active != player) return;
+                if (http == 458) showLabel("Kontot används redan på en annan skärm – väntar på ledig plats…");
+                // Spelaren försöker själv igen från samma ställe: ge den tid
+                if (player.getPlaybackState() == Player.STATE_BUFFERING) { ui.removeCallbacks(stallWatch); ui.postDelayed(stallWatch, START_MS); }
+            }
+        });
+        player.setMediaSource(sources.createMediaSource(itemFor(url, title)), Math.max(0, startMs));
+        player.setPlayWhenReady(true);
+        player.prepare();
+
         ui.postDelayed(frozenCheck, 3000);
         setupCast(root, in.getBooleanExtra("castOnStart", false));
         if (urls != null && urls.size() > 1) showLabel(title);
@@ -267,8 +283,15 @@ public class PlayerActivity extends AppCompatActivity {
             .setKeepPostFor302Redirects(true);
         return new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, http))
             .setLoadErrorHandlingPolicy(new DefaultLoadErrorHandlingPolicy() {
-                // 458 (för många strömmar): inga snabba omförsök i bakgrunden, scheduleRetry väntar i stället
-                @Override public long getRetryDelayMsFor(LoadErrorInfo info) { return httpCode(info.exception) == 458 ? C.TIME_UNSET : super.getRetryDelayMsFor(info); }
+                // 458 (för många strömmar): vänta och fortsätt från samma byte. En hel omstart öppnar flera nya
+                // anslutningar (början, index, hoppet till rätt tid) och nekas då lätt igen.
+                @Override public long getRetryDelayMsFor(LoadErrorInfo info) {
+                    int http = httpCode(info.exception);
+                    if (http == 458) return Math.min(6000, 1500L * info.errorCount);
+                    if (http >= 400 && http < 500) return C.TIME_UNSET; // andra nej ändras inte av att fråga igen
+                    return super.getRetryDelayMsFor(info);
+                }
+                @Override public int getMinimumLoadableRetryCount(int dataType) { return 8; }
             });
     }
 
@@ -589,6 +612,8 @@ public class PlayerActivity extends AppCompatActivity {
             result.putExtra("positionMs", p.getCurrentPosition());
             result.putExtra("durationMs", dur == C.TIME_UNSET ? 0 : dur);
         }
+        // Släpp anslutningen direkt. Androids onDestroy kan dröja flera sekunder, och då nekas nästa avsnitt.
+        if (player != null && active == player) player.stop();
         result.putExtra("ended", ended);
         result.putExtra("index", index);
         if (error != null) result.putExtra("error", error);

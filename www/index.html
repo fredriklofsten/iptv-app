@@ -2748,9 +2748,10 @@ async function sendPlayerLog(){
   if (!NativePlayer || !user) return;
   try {
     const l = (await NativePlayer.takeLog())?.log; if (!l) return;
-    let con = null;
-    if (curXt) try { const u = (await withTimeout(xtApi(curXt, ''), 15000)).user_info || {}; con = { aktiva: u.active_cons, max: u.max_connections, status: u.status }; } catch(_) {}
-    reportError('player-log', l, { skarmar: con });
+    const screens = async () => { if (!curXt) return null; try { const u = (await withTimeout(xtApi(curXt, ''), 15000)).user_info || {}; return { aktiva: u.active_cons, max: u.max_connections, status: u.status }; } catch(_) { return null; } };
+    reportError('player-log', l, { skarmar: await screens() });
+    // En halv minut senare är vår egen ström släppt: är någon fortfarande aktiv är det en annan enhet
+    setTimeout(async () => { if (nativeBusy) return; const k = await screens(); if (k && !nativeBusy) reportError('player-log', 'skärmar 30 s efter stopp ' + new Date().toLocaleTimeString('sv-SE'), { skarmar: k }); }, 30000);
   } catch(_) {}
 }
 setTimeout(sendPlayerLog, 20000); // fångar loggen även om appen stängdes mitt i
